@@ -4,14 +4,29 @@ import streamlit as st
 from dotenv import load_dotenv
 from supabase import create_client, Client
 
-
 load_dotenv()
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
 SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
-if not SUPABASE_URL or not SUPABASE_KEY:
-    st.error("Supabase configuration is missing. Check your .env file.")
-    st.stop()
 
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+def create_supabase_client() -> Client:
+    """Create a new Supabase client."""
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise RuntimeError(
+            "Supabase configuration is missing. Check your .env file."
+        )
+
+    return create_client(SUPABASE_URL, SUPABASE_KEY)
+
+
+def get_supabase_client() -> Client:
+    """Get a client dedicated to the current Streamlit session."""
+    if "supabase_client" not in st.session_state:
+        st.session_state["supabase_client"] = create_supabase_client()
+
+    return st.session_state["supabase_client"]
+
+
+
+supabase: Client = create_supabase_client()
