@@ -2,10 +2,13 @@
 from src.database.config import get_supabase_client
 
 
-
+# =============================================
+# TEACHER AUTHENTICATION
+# =============================================
 
 def register_teacher(email, password, name):
     client = get_supabase_client()
+
     return client.auth.sign_up({
         "email": email.strip(),
         "password": password,
@@ -14,36 +17,25 @@ def register_teacher(email, password, name):
                 "name": name.strip(),
                 "role": "teacher",
             }
-        }
+        },
     })
 
-def teacher_login(email, password):
-    """Sign in a teacher using Supabase Auth."""
 
+def teacher_login(email, password):
     client = get_supabase_client()
 
-    return client.auth.sign_in_with_password(
-        {
-            "email": email.strip(),
-            "password": password,
-        }
-    )
+    return client.auth.sign_in_with_password({
+        "email": email.strip(),
+        "password": password,
+    })
 
 
 def teacher_logout():
-    """Sign out the current teacher."""
-
     client = get_supabase_client()
     client.auth.sign_out()
 
 
-# =============================================
-# TEACHER PROFILE
-# =============================================
-
 def get_teacher_profile(user_id):
-    """Get the database profile linked to an Auth user."""
-
     client = get_supabase_client()
 
     response = (
@@ -58,23 +50,19 @@ def get_teacher_profile(user_id):
 
 
 def get_teacher_id(user_id):
-    """Return the database teacher ID for an authenticated user."""
-
     profile = get_teacher_profile(user_id)
 
     if not profile:
-        raise ValueError(
-            "Teacher profile not found. Please check your teacher account."
-        )
+        raise ValueError("Teacher profile not found.")
 
     return profile["id"]
 
 
-
+# =============================================
+# TEACHER SUBJECTS
+# =============================================
 
 def create_subject(user_id, subject_code, name, section):
-    """Create a subject owned by the authenticated teacher."""
-
     client = get_supabase_client()
     teacher_id = get_teacher_id(user_id)
 
@@ -87,14 +75,12 @@ def create_subject(user_id, subject_code, name, section):
 
     response = (
         client.table("subjects")
-        .insert(
-            {
-                "subject_code": subject_code,
-                "name": name,
-                "section": section,
-                "teacher_id": teacher_id,
-            }
-        )
+        .insert({
+            "subject_code": subject_code,
+            "name": name,
+            "section": section,
+            "teacher_id": teacher_id,
+        })
         .execute()
     )
 
@@ -102,8 +88,6 @@ def create_subject(user_id, subject_code, name, section):
 
 
 def get_teacher_subjects(user_id):
-    """Fetch subjects belonging to the authenticated teacher."""
-
     client = get_supabase_client()
     teacher_id = get_teacher_id(user_id)
 
@@ -118,16 +102,8 @@ def get_teacher_subjects(user_id):
     return response.data or []
 
 
-
-
 def enroll_student(student_name, subject_id):
-    """
-    Enroll a student in a subject using the controlled
-    Supabase database function.
-    """
-
     client = get_supabase_client()
-
     student_name = student_name.strip()
 
     if not student_name:
@@ -148,12 +124,7 @@ def enroll_student(student_name, subject_id):
 
 
 def get_enrolled_students(subject_id):
-    """
-    Retrieve students enrolled in a subject.
-
-    Supabase Row Level Security must allow the current
-    teacher to access the requested enrollment records.
-    """
+    """Fetch student IDs and names for a subject."""
 
     client = get_supabase_client()
 
@@ -174,22 +145,78 @@ def get_enrolled_students(subject_id):
         student = enrollment.get("students")
 
         if student:
-            students.append(
-                {
-                    "id": student["id"],
-                    "name": student["name"],
-                }
-            )
+            students.append({
+                "id": student["id"],
+                "name": student["name"],
+            })
 
     return students
+
+
+def get_enrolled_students_with_embeddings(subject_id):
+    """
+    Fetch enrolled students with valid stored face embeddings.
+
+    Each returned record contains:
+        id: Student database ID
+        name: Student name
+        embedding: 128-dimensional face embedding
+
+    Students without a valid embedding are skipped.
+    """
+
+    client = get_supabase_client()
+
+    if not subject_id:
+        raise ValueError("Please select a subject.")
+
+    response = (
+        client.table("subject_students")
+        .select("student_id, students(id, name, face_embedding)")
+        .eq("subject_id", int(subject_id))
+        .order("student_id")
+        .execute()
+    )
+
+    students = []
+
+    for enrollment in response.data or []:
+        student = enrollment.get("students")
+
+        if not student:
+            continue
+
+        embedding = student.get("face_embedding")
+
+        # JSONB embeddings should be lists containing 128 numbers.
+        if not isinstance(embedding, list) or len(embedding) != 128:
+            continue
+
+        # Reject malformed embeddings.
+        try:
+            if any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                for value in embedding
+            ):
+                continue
+        except TypeError:
+            continue
+
+        students.append({
+            "id": student["id"],
+            "name": student["name"],
+            "embedding": embedding,
+        })
+
+    return students
+
 
 # =============================================
 # STUDENT AUTHENTICATION
 # =============================================
 
 def register_student(email, password, name):
-    """Register a student using Supabase Auth."""
-
     client = get_supabase_client()
 
     name = name.strip()
@@ -199,7 +226,9 @@ def register_student(email, password, name):
         raise ValueError("Please fill in all registration fields.")
 
     if len(password) < 8:
-        raise ValueError("Password must contain at least 8 characters.")
+        raise ValueError(
+            "Password must contain at least 8 characters."
+        )
 
     return client.auth.sign_up({
         "email": email,
@@ -209,13 +238,11 @@ def register_student(email, password, name):
                 "name": name,
                 "role": "student",
             }
-        }
+        },
     })
 
 
 def student_login(email, password):
-    """Sign in a student using Supabase Auth."""
-
     client = get_supabase_client()
 
     return client.auth.sign_in_with_password({
@@ -225,15 +252,11 @@ def student_login(email, password):
 
 
 def student_logout():
-    """Sign out the current user."""
-
     client = get_supabase_client()
     client.auth.sign_out()
 
 
 def get_student_profile(user_id):
-    """Get the student record linked to an Auth account."""
-
     client = get_supabase_client()
 
     response = (
@@ -248,13 +271,93 @@ def get_student_profile(user_id):
 
 
 def get_student_id(user_id):
-    """Return the database student ID for an authenticated student."""
-
     profile = get_student_profile(user_id)
 
     if not profile:
         raise ValueError(
-            "Student profile not found. Please contact support."
+            "Student profile not found. Please check your account setup."
         )
 
     return profile["id"]
+
+
+# =============================================
+# STUDENT SUBJECT ENROLLMENT
+# =============================================
+
+def join_subject_by_code(subject_code):
+    client = get_supabase_client()
+    subject_code = subject_code.strip().upper()
+
+    if not subject_code:
+        raise ValueError("Please enter a subject code.")
+
+    response = client.rpc(
+        "enroll_student_by_code",
+        {"p_subject_code": subject_code},
+    ).execute()
+
+    return response.data
+
+
+def get_student_subjects(user_id):
+    """Fetch subjects enrolled by the authenticated student."""
+
+    client = get_supabase_client()
+    student_id = get_student_id(user_id)
+
+    response = (
+        client.table("subject_students")
+        .select(
+            "subject_id, subjects(id, subject_code, name, section)"
+        )
+        .eq("student_id", student_id)
+        .execute()
+    )
+
+    subjects = []
+
+    for enrollment in response.data or []:
+        subject = enrollment.get("subjects")
+
+        if subject:
+            subjects.append({
+                "id": subject["id"],
+                "subject_code": subject["subject_code"],
+                "name": subject["name"],
+                "section": subject["section"],
+            })
+
+    return subjects
+
+def save_student_face_embedding(embedding):
+    """
+    Save a face embedding for the currently authenticated student.
+    The Supabase SQL function determines which student to update.
+    """
+    import math
+
+    if not isinstance(embedding, (list, tuple)) or len(embedding) != 128:
+        raise ValueError(
+            "Face embedding must contain exactly 128 values."
+        )
+
+    validated_embedding = []
+
+    for value in embedding:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("Embedding values must be numbers.")
+
+        if not math.isfinite(value):
+            raise ValueError("Embedding values must be finite.")
+
+        validated_embedding.append(float(value))
+
+    client = get_supabase_client()
+
+    response = client.rpc(
+        "save_my_face_embedding",
+        {"p_embedding": validated_embedding},
+    ).execute()
+
+    return response.data
