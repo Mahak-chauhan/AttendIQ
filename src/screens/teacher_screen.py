@@ -1,7 +1,12 @@
 
 import streamlit as st
+import tempfile
+from datetime import datetime
+from pathlib import Path
 
 from src.components.share_subject_dialog import share_subject_dialog
+from src.face_recognition.face_detector import detect_faces
+from src.face_recognition.face_matcher import find_best_match
 from src.database.db import (
     register_teacher,
     teacher_login,
@@ -10,6 +15,9 @@ from src.database.db import (
     get_teacher_subjects,
     enroll_student,
     get_enrolled_students,
+    get_enrolled_students_with_embeddings,
+    record_confirmed_attendance,
+    get_teacher_attendance_records,
 )
 
 
@@ -106,21 +114,67 @@ def teacher_screen():
             st.subheader("Dashboard Overview")
             st.caption("Your teaching activity at a glance.")
 
+            # Load real values using the database helpers already in the project.
+            subjects = []
+            total_enrollments = 0
+            attendance_records = []
+            subjects_error = None
+            attendance_error = None
+
+            try:
+                subjects = get_teacher_subjects(teacher_user_id) or []
+                for subject in subjects:
+                    try:
+                        students = get_enrolled_students(subject["id"]) or []
+                        total_enrollments += len(students)
+                    except Exception:
+                        # Keep the dashboard usable if one subject's enrollment
+                        # list cannot be loaded; explain the limitation below.
+                        subjects_error = "Some enrollment counts could not be loaded."
+            except Exception as error:
+                subjects_error = str(error)
+
+            try:
+                attendance_records = get_teacher_attendance_records(
+                    teacher_user_id
+                ) or []
+            except Exception as error:
+                attendance_error = str(error)
+
+            # A class session is counted once per subject and calendar date,
+            # even if several students have attendance rows for that session.
+            class_sessions = set()
+            for record in attendance_records:
+                timestamp = record.get("timestamp")
+                subject_key = record.get("subject_id") or record.get("subject_code") or record.get("subject_name")
+                if timestamp and subject_key:
+                    class_sessions.add((str(subject_key), str(timestamp)[:10]))
+
             col1, col2, col3 = st.columns(3)
 
             with col1:
-                st.metric("My Subjects", "—")
+                st.metric("My Subjects", len(subjects))
 
             with col2:
-                st.metric("Total Students", "—")
+                st.metric("Student Enrollments", total_enrollments)
 
             with col3:
-                st.metric("Classes Held", "—")
+                st.metric(
+                    "Classes Held",
+                    len(class_sessions) if not attendance_error else "—",
+                )
 
-            st.info(
-                "Dashboard statistics will be available after we connect "
-                "student and attendance data."
-            )
+            if subjects_error:
+                st.warning(
+                    "Subject or enrollment statistics may be incomplete. "
+                    "Details: " + subjects_error
+                )
+            if attendance_error:
+                st.info(
+                    "Class-session statistics are unavailable because the "
+                    "secure attendance-records query could not be loaded. "
+                    "Your subjects and enrollment count are still shown."
+                )
 
             st.write("")
             st.subheader("Quick Actions")
@@ -408,12 +462,238 @@ def teacher_screen():
         elif selected_page == "Take Attendance":
 
             st.subheader("Take Attendance")
-            st.write("Record attendance for a selected class.")
-
-            st.info(
-                "Attendance capture will be implemented after we connect "
-                "student identification and attendance recording."
+            st.write(
+                "Capture a photo, review possible matches, and explicitly "
+                "confirm attendance only after verifying the student's identity."
             )
+
+            try:
+                subjects = get_teacher_subjects(teacher_user_id)
+
+                if not subjects:
+                    st.info(
+                        "Create a subject in My Subjects before taking attendance."
+                    )
+                else:
+                    subject_options = {
+                        (
+                            f"{subject['name']} "
+                            f"({subject['subject_code']}) — "
+                            f"{subject['section']}"
+                        ): subject
+                        for subject in subjects
+                    }
+
+                    selected_label = st.selectbox(
+                        "Select Subject",
+                        options=list(subject_options.keys()),
+                        key="attendance_subject_selector",
+                    )
+                    selected_subject = subject_options[selected_label]
+                    subject_id = int(selected_subject["id"])
+
+                    st.caption(
+                        "Only enrolled students with stored face embeddings are considered."
+                    )
+                    st.warning(
+                        "Face matching is only a candidate aid, not proof of identity. "
+                        "Attendance is saved only after the teacher explicitly confirms it."
+                    )
+
+                    photo = st.camera_input(
+                        "Capture a student photo",
+                        key="attendance_camera",
+                    )
+
+                    if photo is not None and st.button(
+                        "Analyze Faces",
+                        type="primary",
+                        key="analyze_attendance_faces",
+                    ):
+                        temp_path = None
+                        try:
+                            with st.spinner("Detecting faces..."):
+                                with tempfile.NamedTemporaryFile(
+                                    suffix=".jpg", delete=False
+                                ) as temp_file:
+                                    temp_file.write(photo.getvalue())
+                                    temp_path = Path(temp_file.name)
+
+                                _, detected_faces = detect_faces(temp_path)
+
+                            analysis_results = []
+                            if not detected_faces:
+                                st.session_state["attendance_analysis_results"] = {
+                                    "subject_id": subject_id,
+                                    "faces": [],
+                                    "message": "No faces were detected. Try a clearer photo with better lighting.",
+                                }
+                            else:
+                                known_students = get_enrolled_students_with_embeddings(
+                                    subject_id
+                                )
+                                if not known_students:
+                                    st.session_state["attendance_analysis_results"] = {
+                                        "subject_id": subject_id,
+                                        "faces": [],
+                                        "message": "No enrolled students with valid face embeddings were found. Register student faces first.",
+                                    }
+                                else:
+                                    normalized_students = [
+                                        {
+                                            **student,
+                                            "student_id": student.get(
+                                                "student_id", student.get("id")
+                                            ),
+                                        }
+                                        for student in known_students
+                                    ]
+
+                                    for face_index, face_data in enumerate(
+                                        detected_faces, start=1
+                                    ):
+                                        candidates = find_best_match(
+                                            face_data["embedding"],
+                                            normalized_students,
+                                        )
+                                        safe_candidates = []
+                                        for candidate in (candidates or [])[:3]:
+                                            if not isinstance(candidate, dict):
+                                                continue
+                                            candidate_id = candidate.get(
+                                                "student_id", candidate.get("id")
+                                            )
+                                            if candidate_id is None:
+                                                continue
+                                            try:
+                                                candidate_id = int(candidate_id)
+                                            except (TypeError, ValueError):
+                                                continue
+
+                                            distance = candidate.get(
+                                                "distance",
+                                                candidate.get("score"),
+                                            )
+                                            try:
+                                                distance = float(distance)
+                                            except (TypeError, ValueError):
+                                                distance = None
+
+                                            safe_candidates.append({
+                                                "id": candidate_id,
+                                                "name": (
+                                                    candidate.get("name")
+                                                    or candidate.get("student_name")
+                                                    or "Unknown candidate"
+                                                ),
+                                                "distance": distance,
+                                            })
+
+                                        analysis_results.append({
+                                            "face_number": face_index,
+                                            "candidates": safe_candidates,
+                                        })
+
+                                    st.session_state["attendance_analysis_results"] = {
+                                        "subject_id": subject_id,
+                                        "faces": analysis_results,
+                                        "message": None,
+                                    }
+                        except Exception as error:
+                            st.error(f"Face analysis failed: {error}")
+                        finally:
+                            if temp_path is not None:
+                                try:
+                                    temp_path.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+
+                    # Keep results across Streamlit reruns caused by confirmation buttons.
+                    saved_analysis = st.session_state.get(
+                        "attendance_analysis_results"
+                    )
+                    if saved_analysis and saved_analysis.get("subject_id") == subject_id:
+                        st.markdown("### Face Analysis Results")
+                        if saved_analysis.get("message"):
+                            st.info(saved_analysis["message"])
+                        elif not saved_analysis.get("faces"):
+                            st.info("No candidate results are available.")
+                        else:
+                            st.write(
+                                f"Detected {len(saved_analysis['faces'])} face(s). "
+                                "No attendance is saved until you confirm a candidate below."
+                            )
+                            for face in saved_analysis["faces"]:
+                                st.markdown(f"**Detected Face {face['face_number']}**")
+                                candidates = face.get("candidates", [])
+                                if not candidates:
+                                    st.warning("No candidate match was returned.")
+                                    continue
+
+                                for rank, candidate in enumerate(candidates, start=1):
+                                    distance_text = (
+                                        f"{candidate['distance']:.4f}"
+                                        if candidate.get("distance") is not None
+                                        else "unavailable"
+                                    )
+                                    st.write(
+                                        f"{rank}. {candidate['name']} "
+                                        f"(ID: {candidate['id']}) — distance: {distance_text}"
+                                    )
+
+                                st.caption(
+                                    "A lower Euclidean distance means a closer embedding, "
+                                    "but it does not prove identity. Verify the person independently."
+                                )
+
+                                top_candidate = candidates[0]
+                                with st.container(border=True):
+                                    st.markdown(
+                                        f"**Review top candidate: {top_candidate['name']} "
+                                        f"(ID: {top_candidate['id']})**"
+                                    )
+                                    verified = st.checkbox(
+                                        "I have independently verified this student's identity and want to record them present.",
+                                        key=(
+                                            f"attendance_verified_{subject_id}_"
+                                            f"{face['face_number']}_{top_candidate['id']}"
+                                        ),
+                                    )
+                                    if st.button(
+                                        "Confirm and Save Attendance",
+                                        key=(
+                                            f"confirm_attendance_{subject_id}_"
+                                            f"{face['face_number']}_{top_candidate['id']}"
+                                        ),
+                                        disabled=not verified,
+                                        type="primary",
+                                    ):
+                                        try:
+                                            result = record_confirmed_attendance(
+                                                int(top_candidate["id"]),
+                                                subject_id,
+                                            )
+                                            if result is True or result == [True]:
+                                                st.success(
+                                                    f"Attendance saved for {top_candidate['name']}."
+                                                )
+                                            else:
+                                                st.success(
+                                                    f"Attendance request completed for {top_candidate['name']}."
+                                                )
+                                            st.session_state.pop(
+                                                f"attendance_verified_{subject_id}_"
+                                                f"{face['face_number']}_{top_candidate['id']}",
+                                                None,
+                                            )
+                                        except Exception as error:
+                                            st.error(
+                                                "Attendance was not saved. "
+                                                f"Supabase response: {error}"
+                                            )
+
+            except Exception as error:
+                st.error(f"Could not load the attendance workspace: {error}")
 
         # =====================================
         # ATTENDANCE RECORDS
@@ -421,12 +701,115 @@ def teacher_screen():
         elif selected_page == "Attendance Records":
 
             st.subheader("Attendance Records")
-            st.write("Review the attendance history for your classes.")
+            st.write("Search and filter attendance history for your classes.")
 
-            st.info(
-                "Attendance records will appear here after attendance "
-                "recording is implemented."
-            )
+            try:
+                records = get_teacher_attendance_records(teacher_user_id) or []
+
+                if not records:
+                    st.info("No attendance records were found for your subjects.")
+                else:
+                    display_records = []
+                    for record in records:
+                        timestamp = record.get("timestamp", "") or ""
+                        parsed_timestamp = None
+
+                        if timestamp:
+                            try:
+                                parsed_timestamp = datetime.fromisoformat(
+                                    str(timestamp).replace("Z", "+00:00")
+                                )
+                            except (ValueError, TypeError):
+                                parsed_timestamp = None
+
+                        display_records.append({
+                            "Date & time (UTC)": str(timestamp),
+                            "Student": str(record.get("student_name", "") or ""),
+                            "Student ID": str(record.get("student_id", "") or ""),
+                            "Subject": str(record.get("subject_name", "") or ""),
+                            "Subject code": str(record.get("subject_code", "") or ""),
+                            "Section": str(record.get("section", "") or ""),
+                            "_date": parsed_timestamp.date() if parsed_timestamp else None,
+                        })
+
+                    st.markdown("### Search and Filters")
+                    search_text = st.text_input(
+                        "Search records",
+                        placeholder="Student name, ID, subject, code, or section...",
+                        key="attendance_records_search",
+                    ).strip().casefold()
+
+                    valid_dates = [row["_date"] for row in display_records if row["_date"]]
+                    start_date = None
+                    end_date = None
+
+                    if valid_dates:
+                        date_col1, date_col2 = st.columns(2)
+                        with date_col1:
+                            start_date = st.date_input(
+                                "Start date",
+                                value=min(valid_dates),
+                                key="attendance_records_start_date",
+                            )
+                        with date_col2:
+                            end_date = st.date_input(
+                                "End date",
+                                value=max(valid_dates),
+                                key="attendance_records_end_date",
+                            )
+                    else:
+                        st.caption("Date filtering is unavailable because the returned records have no valid timestamps.")
+
+                    if start_date and end_date and start_date > end_date:
+                        st.warning("Start date must be on or before end date.")
+                    else:
+                        filtered_records = []
+                        for row in display_records:
+                            searchable_text = " ".join([
+                                row["Student"], row["Student ID"], row["Subject"],
+                                row["Subject code"], row["Section"],
+                            ]).casefold()
+
+                            if search_text and search_text not in searchable_text:
+                                continue
+
+                            record_date = row["_date"]
+                            if start_date and end_date:
+                                if record_date is None or record_date < start_date or record_date > end_date:
+                                    continue
+
+                            filtered_records.append(row)
+
+                        metric_col1, metric_col2 = st.columns(2)
+                        with metric_col1:
+                            st.metric("Matching Records", len(filtered_records))
+                        with metric_col2:
+                            unique_students = {
+                                row["Student ID"] for row in filtered_records if row["Student ID"]
+                            }
+                            st.metric("Unique Students", len(unique_students))
+
+                        if filtered_records:
+                            table_records = [
+                                {key: value for key, value in row.items() if key != "_date"}
+                                for row in filtered_records
+                            ]
+                            st.dataframe(
+                                table_records,
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                        else:
+                            st.info("No records match your search and date filters.")
+
+                    st.caption("Timestamps are displayed in UTC, as returned by Supabase.")
+
+            except Exception as error:
+                st.error(
+                    "Could not load attendance records. Check that the secure "
+                    "get_my_teacher_attendance database function is installed. "
+                    f"Details: {error}"
+                )
 
         return
 

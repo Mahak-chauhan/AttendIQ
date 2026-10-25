@@ -361,3 +361,36 @@ def save_student_face_embedding(embedding):
     ).execute()
 
     return response.data
+
+def record_confirmed_attendance(student_id: int, subject_id: int):
+    """
+    Record attendance through the secure Supabase RPC function.
+    The database verifies teacher ownership, student enrollment,
+    and duplicate attendance.
+    """
+    if isinstance(student_id, bool) or not isinstance(student_id, int):
+        raise ValueError("Student ID must be an integer.")
+
+    if isinstance(subject_id, bool) or not isinstance(subject_id, int):
+        raise ValueError("Subject ID must be an integer.")
+
+    client = get_supabase_client()
+
+    response = client.rpc(
+        "record_confirmed_attendance",
+        {
+            "p_student_id": student_id,
+            "p_subject_id": subject_id,
+        },
+    ).execute()
+
+    return response.data
+
+def get_teacher_attendance_records(user_id: str):
+    """Fetch attendance records for the authenticated teacher."""
+    if not user_id:
+        raise ValueError("Teacher authentication is required.")
+
+    client = get_supabase_client()
+    response = client.rpc("get_my_teacher_attendance").execute()
+    return response.data or []
