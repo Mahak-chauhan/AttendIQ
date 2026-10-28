@@ -500,197 +500,247 @@ def teacher_screen():
                         "Attendance is saved only after the teacher explicitly confirms it."
                     )
 
-                    photo = st.camera_input(
-                        "Capture a student photo",
-                        key="attendance_camera",
+                    st.markdown("### Upload Classroom Photos")
+                    st.write(
+                        "Upload several classroom photos from the same class session. "
+                        "AttendIQ will combine repeated candidate matches across photos."
+                    )
+                    uploaded_photos = st.file_uploader(
+                        "Choose classroom photos",
+                        type=["jpg", "jpeg", "png"],
+                        accept_multiple_files=True,
+                        key="attendance_classroom_photos",
+                        help="Select multiple JPG or PNG images. Clear photos with visible faces work best.",
                     )
 
-                    if photo is not None and st.button(
-                        "Analyze Faces",
+                    analyze_clicked = st.button(
+                        "Analyze Classroom Photos",
                         type="primary",
-                        key="analyze_attendance_faces",
-                    ):
-                        temp_path = None
+                        key="analyze_attendance_photos",
+                        disabled=not uploaded_photos,
+                    )
+
+                    if analyze_clicked and uploaded_photos:
+                        temp_paths = []
                         try:
-                            with st.spinner("Detecting faces..."):
-                                with tempfile.NamedTemporaryFile(
-                                    suffix=".jpg", delete=False
-                                ) as temp_file:
-                                    temp_file.write(photo.getvalue())
-                                    temp_path = Path(temp_file.name)
-
-                                _, detected_faces = detect_faces(temp_path)
-
-                            analysis_results = []
-                            if not detected_faces:
+                            known_students = get_enrolled_students_with_embeddings(
+                                subject_id
+                            )
+                            if not known_students:
                                 st.session_state["attendance_analysis_results"] = {
                                     "subject_id": subject_id,
-                                    "faces": [],
-                                    "message": "No faces were detected. Try a clearer photo with better lighting.",
+                                    "students": [],
+                                    "photos_processed": 0,
+                                    "faces_detected": 0,
+                                    "unmatched_faces": 0,
+                                    "message": (
+                                        "No enrolled students with valid face embeddings were found. "
+                                        "Students must register their faces first."
+                                    ),
                                 }
                             else:
-                                known_students = get_enrolled_students_with_embeddings(
-                                    subject_id
-                                )
-                                if not known_students:
-                                    st.session_state["attendance_analysis_results"] = {
-                                        "subject_id": subject_id,
-                                        "faces": [],
-                                        "message": "No enrolled students with valid face embeddings were found. Register student faces first.",
+                                normalized_students = [
+                                    {
+                                        **student,
+                                        "student_id": student.get(
+                                            "student_id", student.get("id")
+                                        ),
                                     }
-                                else:
-                                    normalized_students = [
-                                        {
-                                            **student,
-                                            "student_id": student.get(
-                                                "student_id", student.get("id")
-                                            ),
-                                        }
-                                        for student in known_students
-                                    ]
+                                    for student in known_students
+                                ]
+                                matched_students = {}
+                                photos_processed = 0
+                                faces_detected = 0
+                                unmatched_faces = 0
+                                face_number = 0
+                                processing_errors = []
 
-                                    for face_index, face_data in enumerate(
-                                        detected_faces, start=1
-                                    ):
-                                        candidates = find_best_match(
-                                            face_data["embedding"],
-                                            normalized_students,
-                                        )
-                                        safe_candidates = []
-                                        for candidate in (candidates or [])[:3]:
-                                            if not isinstance(candidate, dict):
-                                                continue
-                                            candidate_id = candidate.get(
-                                                "student_id", candidate.get("id")
+                                with st.spinner(
+                                    f"Analyzing {len(uploaded_photos)} classroom photo(s)..."
+                                ):
+                                    for uploaded_photo in uploaded_photos:
+                                        suffix = Path(uploaded_photo.name).suffix.lower()
+                                        if suffix not in {".jpg", ".jpeg", ".png"}:
+                                            processing_errors.append(
+                                                f"Skipped unsupported file: {uploaded_photo.name}"
                                             )
-                                            if candidate_id is None:
-                                                continue
-                                            try:
-                                                candidate_id = int(candidate_id)
-                                            except (TypeError, ValueError):
-                                                continue
+                                            continue
 
-                                            distance = candidate.get(
-                                                "distance",
-                                                candidate.get("score"),
-                                            )
-                                            try:
-                                                distance = float(distance)
-                                            except (TypeError, ValueError):
-                                                distance = None
+                                        temp_path = None
+                                        try:
+                                            with tempfile.NamedTemporaryFile(
+                                                suffix=suffix, delete=False
+                                            ) as temp_file:
+                                                temp_file.write(uploaded_photo.getvalue())
+                                                temp_path = Path(temp_file.name)
+                                                temp_paths.append(temp_path)
 
-                                            safe_candidates.append({
-                                                "id": candidate_id,
-                                                "name": (
+                                            _, detected_faces = detect_faces(temp_path)
+                                            photos_processed += 1
+                                            faces_detected += len(detected_faces)
+
+                                            for face_data in detected_faces:
+                                                face_number += 1
+                                                candidates = find_best_match(
+                                                    face_data["embedding"],
+                                                    normalized_students,
+                                                )
+                                                if not candidates or not isinstance(candidates[0], dict):
+                                                    unmatched_faces += 1
+                                                    continue
+
+                                                candidate = candidates[0]
+                                                candidate_id = candidate.get(
+                                                    "student_id", candidate.get("id")
+                                                )
+                                                try:
+                                                    candidate_id = int(candidate_id)
+                                                except (TypeError, ValueError):
+                                                    unmatched_faces += 1
+                                                    continue
+
+                                                distance = candidate.get(
+                                                    "distance", candidate.get("score")
+                                                )
+                                                try:
+                                                    distance = float(distance)
+                                                except (TypeError, ValueError):
+                                                    distance = None
+
+                                                candidate_name = (
                                                     candidate.get("name")
                                                     or candidate.get("student_name")
                                                     or "Unknown candidate"
-                                                ),
-                                                "distance": distance,
-                                            })
+                                                )
+                                                existing = matched_students.get(candidate_id)
+                                                if existing is None:
+                                                    matched_students[candidate_id] = {
+                                                        "id": candidate_id,
+                                                        "name": candidate_name,
+                                                        "appearances": 1,
+                                                        "best_distance": distance,
+                                                    }
+                                                else:
+                                                    existing["appearances"] += 1
+                                                    old_distance = existing.get("best_distance")
+                                                    if distance is not None and (
+                                                        old_distance is None or distance < old_distance
+                                                    ):
+                                                        existing["best_distance"] = distance
+                                        except Exception as photo_error:
+                                            processing_errors.append(
+                                                f"{uploaded_photo.name}: {photo_error}"
+                                            )
+                                        finally:
+                                            # Keep temporary files until processing is complete;
+                                            # all are removed in the outer finally block.
+                                            pass
 
-                                        analysis_results.append({
-                                            "face_number": face_index,
-                                            "candidates": safe_candidates,
-                                        })
+                                student_results = sorted(
+                                    matched_students.values(),
+                                    key=lambda item: item["name"].casefold(),
+                                )
+                                message = None
+                                if photos_processed == 0:
+                                    message = "No photos could be processed. Check the file types and try again."
+                                elif faces_detected == 0:
+                                    message = "No faces were detected in the uploaded photos. Try clearer photos with good lighting."
 
-                                    st.session_state["attendance_analysis_results"] = {
-                                        "subject_id": subject_id,
-                                        "faces": analysis_results,
-                                        "message": None,
-                                    }
+                                st.session_state["attendance_analysis_results"] = {
+                                    "subject_id": subject_id,
+                                    "students": student_results,
+                                    "photos_processed": photos_processed,
+                                    "faces_detected": faces_detected,
+                                    "unmatched_faces": unmatched_faces,
+                                    "processing_errors": processing_errors,
+                                    "message": message,
+                                }
                         except Exception as error:
-                            st.error(f"Face analysis failed: {error}")
+                            st.error(f"Classroom photo analysis failed: {error}")
                         finally:
-                            if temp_path is not None:
+                            for temp_path in temp_paths:
                                 try:
                                     temp_path.unlink(missing_ok=True)
                                 except OSError:
                                     pass
 
-                    # Keep results across Streamlit reruns caused by confirmation buttons.
+                    # Keep the proposed list across Streamlit reruns caused by confirmation buttons.
                     saved_analysis = st.session_state.get(
                         "attendance_analysis_results"
                     )
                     if saved_analysis and saved_analysis.get("subject_id") == subject_id:
-                        st.markdown("### Face Analysis Results")
+                        st.markdown("### Classroom Analysis Results")
                         if saved_analysis.get("message"):
                             st.info(saved_analysis["message"])
-                        elif not saved_analysis.get("faces"):
-                            st.info("No candidate results are available.")
-                        else:
-                            st.write(
-                                f"Detected {len(saved_analysis['faces'])} face(s). "
-                                "No attendance is saved until you confirm a candidate below."
+
+                        st.write(
+                            f"Photos processed: **{saved_analysis.get('photos_processed', 0)}** · "
+                            f"Faces detected: **{saved_analysis.get('faces_detected', 0)}** · "
+                            f"Unmatched faces: **{saved_analysis.get('unmatched_faces', 0)}**"
+                        )
+
+                        for processing_error in saved_analysis.get("processing_errors", []):
+                            st.warning(processing_error)
+
+                        student_results = saved_analysis.get("students", [])
+                        if student_results:
+                            st.caption(
+                                f"Found {len(student_results)} unique student candidate(s) across the uploaded photos. "
+                                "Repeated matches are combined; no attendance is saved automatically."
                             )
-                            for face in saved_analysis["faces"]:
-                                st.markdown(f"**Detected Face {face['face_number']}**")
-                                candidates = face.get("candidates", [])
-                                if not candidates:
-                                    st.warning("No candidate match was returned.")
-                                    continue
-
-                                for rank, candidate in enumerate(candidates, start=1):
-                                    distance_text = (
-                                        f"{candidate['distance']:.4f}"
-                                        if candidate.get("distance") is not None
-                                        else "unavailable"
-                                    )
-                                    st.write(
-                                        f"{rank}. {candidate['name']} "
-                                        f"(ID: {candidate['id']}) — distance: {distance_text}"
-                                    )
-
-                                st.caption(
-                                    "A lower Euclidean distance means a closer embedding, "
-                                    "but it does not prove identity. Verify the person independently."
+                            for candidate in student_results:
+                                candidate_id = int(candidate["id"])
+                                distance = candidate.get("best_distance")
+                                distance_text = (
+                                    f"{distance:.4f}" if distance is not None else "unavailable"
                                 )
-
-                                top_candidate = candidates[0]
                                 with st.container(border=True):
                                     st.markdown(
-                                        f"**Review top candidate: {top_candidate['name']} "
-                                        f"(ID: {top_candidate['id']})**"
+                                        f"**{candidate['name']}** (Student ID: {candidate_id})"
+                                    )
+                                    st.write(
+                                        f"Appeared as a top candidate: {candidate['appearances']} time(s) · "
+                                        f"Best embedding distance: {distance_text}"
+                                    )
+                                    st.caption(
+                                        "A lower distance indicates a closer embedding, not proof of identity. "
+                                        "Review the original classroom photos and verify identity independently."
                                     )
                                     verified = st.checkbox(
-                                        "I have independently verified this student's identity and want to record them present.",
-                                        key=(
-                                            f"attendance_verified_{subject_id}_"
-                                            f"{face['face_number']}_{top_candidate['id']}"
-                                        ),
+                                        "I independently verified this student's identity and want to record them present.",
+                                        key=f"attendance_verified_{subject_id}_{candidate_id}",
                                     )
                                     if st.button(
                                         "Confirm and Save Attendance",
-                                        key=(
-                                            f"confirm_attendance_{subject_id}_"
-                                            f"{face['face_number']}_{top_candidate['id']}"
-                                        ),
+                                        key=f"confirm_attendance_{subject_id}_{candidate_id}",
                                         disabled=not verified,
                                         type="primary",
                                     ):
                                         try:
                                             result = record_confirmed_attendance(
-                                                int(top_candidate["id"]),
-                                                subject_id,
+                                                candidate_id, subject_id
                                             )
                                             if result is True or result == [True]:
                                                 st.success(
-                                                    f"Attendance saved for {top_candidate['name']}."
+                                                    f"Attendance saved for {candidate['name']}."
                                                 )
                                             else:
                                                 st.success(
-                                                    f"Attendance request completed for {top_candidate['name']}."
+                                                    f"Attendance request completed for {candidate['name']}. "
+                                                    "If the student was already marked present today, the database may reject a duplicate."
                                                 )
                                             st.session_state.pop(
-                                                f"attendance_verified_{subject_id}_"
-                                                f"{face['face_number']}_{top_candidate['id']}",
+                                                f"attendance_verified_{subject_id}_{candidate_id}",
                                                 None,
                                             )
                                         except Exception as error:
                                             st.error(
-                                                "Attendance was not saved. "
-                                                f"Supabase response: {error}"
+                                                f"Attendance was not saved for {candidate['name']}: {error}"
                                             )
+                        elif not saved_analysis.get("message"):
+                            st.info(
+                                "No candidate matches were found. Check face registration and image quality."
+                            )
 
             except Exception as error:
                 st.error(f"Could not load the attendance workspace: {error}")

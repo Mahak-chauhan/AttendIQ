@@ -394,3 +394,99 @@ def get_teacher_attendance_records(user_id: str):
     client = get_supabase_client()
     response = client.rpc("get_my_teacher_attendance").execute()
     return response.data or []
+
+def get_my_student_attendance():
+    """Fetch attendance records belonging to the authenticated student."""
+    client = get_supabase_client()
+
+    response = client.rpc(
+        "get_my_student_attendance"
+    ).execute()
+
+    return response.data or []
+
+def save_student_voice_embedding(embedding):
+    """Save a voice embedding for the currently authenticated student."""
+    import math
+
+    if not isinstance(embedding, (list, tuple)) or len(embedding) != 256:
+        raise ValueError("Voice embedding must contain exactly 256 values.")
+
+    validated_embedding = []
+
+    for value in embedding:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("Voice embedding values must be numbers.")
+
+        if not math.isfinite(value):
+            raise ValueError("Voice embedding values must be finite.")
+
+        validated_embedding.append(float(value))
+
+    client = get_supabase_client()
+
+    response = client.rpc(
+        "save_my_voice_embedding",
+        {"p_embedding": validated_embedding},
+    ).execute()
+
+    return response.data
+
+def save_student_voice_embedding(embedding):
+    """Save a validated voice embedding for the authenticated student."""
+    import math
+
+    if not isinstance(embedding, (list, tuple)) or len(embedding) != 256:
+        raise ValueError("Voice embedding must contain exactly 256 values.")
+
+    validated_embedding = []
+
+    for value in embedding:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("Voice embedding values must be numbers.")
+
+        if not math.isfinite(value):
+            raise ValueError("Voice embedding values must be finite.")
+
+        validated_embedding.append(float(value))
+
+    client = get_supabase_client()
+    response = client.rpc(
+        "save_my_voice_embedding",
+        {"p_embedding": validated_embedding},
+    ).execute()
+
+    return response.data
+
+def get_my_voice_embedding():
+    """Retrieve the voice embedding for the authenticated student."""
+    client = get_supabase_client()
+
+    response = client.rpc(
+        "get_my_voice_embedding"
+    ).execute()
+
+    embedding = response.data
+
+    if embedding is None:
+        return None
+
+    if not isinstance(embedding, list) or len(embedding) != 256:
+        raise ValueError(
+            "The stored voice embedding has an invalid format."
+        )
+
+    import math
+
+    validated = []
+
+    for value in embedding:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("The stored voice embedding contains invalid values.")
+
+        if not math.isfinite(value):
+            raise ValueError("The stored voice embedding contains non-finite values.")
+
+        validated.append(float(value))
+
+    return validated

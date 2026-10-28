@@ -13,8 +13,11 @@ from src.database.db import (
     join_subject_by_code,
     get_enrolled_students_with_embeddings,
     save_student_face_embedding,
+    get_my_student_attendance,
 )
 from src.face_recognition.face_detector import detect_faces
+from src.database.db import save_student_voice_embedding
+from src.face_recognition.voice_matcher import generate_voice_embedding
 
 
 def student_screen():
@@ -268,6 +271,110 @@ def show_student_dashboard(user):
         )
 
     # =============================================
+    # MY ATTENDANCE HISTORY
+    # =============================================
+    st.divider()
+    st.subheader("📅 My Attendance")
+    st.caption(
+        "These are attendance records saved for your account. "
+        "A percentage is not shown because the system does not yet "
+        "track every class session, including classes you missed."
+    )
+
+    try:
+        attendance_records = get_my_student_attendance()
+
+        if not attendance_records:
+            st.info(
+                "No attendance records were found yet. "
+                "Once your teacher confirms attendance, it will appear here."
+            )
+        else:
+            # Summary counts reflect recorded present entries only.
+            total_recorded = len(attendance_records)
+            subject_counts = {}
+            display_records = []
+
+            for record in attendance_records:
+                subject_code = record.get("subject_code") or "N/A"
+                subject_name = record.get("subject_name") or "Unknown subject"
+                section_name = record.get("section") or "N/A"
+                subject_key = (
+                    record.get("subject_id"),
+                    subject_name,
+                    subject_code,
+                    section_name,
+                )
+                subject_counts[subject_key] = subject_counts.get(subject_key, 0) + 1
+
+                raw_timestamp = record.get("attendance_timestamp")
+                formatted_timestamp = "Unknown date"
+                if raw_timestamp:
+                    try:
+                        from datetime import datetime
+                        parsed_timestamp = datetime.fromisoformat(
+                            str(raw_timestamp).replace("Z", "+00:00")
+                        )
+                        formatted_timestamp = parsed_timestamp.strftime(
+                            "%d %b %Y, %I:%M %p UTC"
+                        )
+                    except (TypeError, ValueError):
+                        formatted_timestamp = str(raw_timestamp)
+
+                display_records.append({
+                    "Date & time": formatted_timestamp,
+                    "Subject": subject_name,
+                    "Subject code": subject_code,
+                    "Section": section_name,
+                })
+
+            metric_col, subject_col = st.columns(2)
+            metric_col.metric("Total Recorded Attendances", total_recorded)
+            subject_col.metric("Subjects With Attendance", len(subject_counts))
+
+            st.markdown("#### Subject-wise Summary")
+            summary_rows = [
+                {
+                    "Subject": subject_name,
+                    "Subject code": subject_code,
+                    "Section": section_name,
+                    "Recorded attendances": count,
+                }
+                for (_, subject_name, subject_code, section_name), count
+                in subject_counts.items()
+            ]
+            st.dataframe(
+                summary_rows,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            st.markdown("#### Attendance History")
+            search_query = st.text_input(
+                "Search by subject name or code",
+                key="student_attendance_search",
+            ).strip().lower()
+            filtered_records = [
+                row for row in display_records
+                if search_query in row["Subject"].lower()
+                or search_query in row["Subject code"].lower()
+            ]
+            st.caption(f"Showing {len(filtered_records)} of {total_recorded} records")
+            st.dataframe(
+                filtered_records,
+                use_container_width=True,
+                hide_index=True,
+            )
+
+    except Exception as error:
+        st.error("Unable to load your attendance history.")
+        st.caption(
+            "Please confirm the get_my_student_attendance SQL function "
+            "exists in Supabase and that your student session is active."
+        )
+        st.exception(error)
+
+    # =============================================
     # CAMERA-BASED FACE REGISTRATION
     # =============================================
     st.divider()
@@ -399,6 +506,54 @@ def show_student_dashboard(user):
 
     except Exception as error:
         st.error(f"Could not retrieve face embeddings: {error}")
+
+    # =============================================
+    # VOICE REGISTRATION
+    # =============================================
+    st.divider()
+    st.subheader("🎙️ Register Your Voice")
+
+    st.write(
+        "Upload a clear recording of your normal speaking voice. "
+        "This saves a voice embedding for future comparison; it does not "
+        "prove identity or automatically mark attendance."
+    )
+
+    st.caption(
+        "Use a short recording with speech, minimal background noise, "
+        "and no other person speaking."
+    )
+
+    st.markdown("#### Record your voice now")
+    st.caption(
+        "Click the microphone recorder, allow browser microphone access, "
+        "speak naturally for about 5–10 seconds, then stop the recording."
+    )
+
+    recorded_voice = st.audio_input(
+        "Record a voice sample",
+        sample_rate=16000,
+        key="student_voice_registration_recorder",
+    )
+
+    if recorded_voice is not None:
+        st.audio(recorded_voice.getvalue(), format="audio/wav")
+
+        if st.button(
+            "Register Recorded Voice",
+            key="register_student_voice_button",
+        ):
+            try:
+                with st.spinner("Processing your recorded voice..."):
+                    embedding = generate_voice_embedding(
+                        recorded_voice.getvalue(),
+                        "recorded_voice.wav",
+                    )
+                    save_student_voice_embedding(embedding)
+
+                st.success("Voice embedding registered successfully.")
+            except Exception as error:
+                st.error(f"Voice registration failed: {error}")
 
     # =============================================
     # LOGOUT
