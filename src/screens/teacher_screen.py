@@ -1,12 +1,18 @@
 
 import streamlit as st
+import io
 import tempfile
 from datetime import datetime
 from pathlib import Path
+import pandas as pd
 
 from src.components.share_subject_dialog import share_subject_dialog
 from src.face_recognition.face_detector import detect_faces
 from src.face_recognition.face_matcher import find_best_match
+from src.face_recognition.voice_matcher import (
+    generate_voice_embedding,
+    compare_voice_embeddings,
+)
 from src.database.db import (
     register_teacher,
     teacher_login,
@@ -16,6 +22,7 @@ from src.database.db import (
     enroll_student,
     get_enrolled_students,
     get_enrolled_students_with_embeddings,
+    get_subject_voice_embeddings,
     record_confirmed_attendance,
     get_teacher_attendance_records,
 )
@@ -694,17 +701,80 @@ def teacher_screen():
                                 distance_text = (
                                     f"{distance:.4f}" if distance is not None else "unavailable"
                                 )
+                                voice_key = f"voice_sim_{subject_id}_{candidate_id}"
+                                voice_sim = st.session_state.get(voice_key)
+
                                 with st.container(border=True):
                                     st.markdown(
-                                        f"**{candidate['name']}** (Student ID: {candidate_id})"
+                                        f"#### {candidate['name']} (Student ID: {candidate_id})"
                                     )
-                                    st.write(
-                                        f"Appeared as a top candidate: {candidate['appearances']} time(s) · "
-                                        f"Best embedding distance: {distance_text}"
-                                    )
+
+                                    # Multimodal Evidence: Face distance & Voice similarity side-by-side
+                                    evidence_col1, evidence_col2 = st.columns(2)
+                                    with evidence_col1:
+                                        st.markdown("**📷 Visual Evidence (Face)**")
+                                        st.metric("Face Embedding Distance", distance_text)
+                                        st.caption(
+                                            f"Appeared in {candidate['appearances']} photo(s). "
+                                            "Euclidean distance between face descriptors: lower values indicate closer similarity."
+                                        )
+
+                                    with evidence_col2:
+                                        st.markdown("**🎙️ Acoustic Evidence (Voice)**")
+                                        if voice_sim is not None:
+                                            st.metric("Voice Cosine Similarity", f"{voice_sim:.3f}")
+                                            st.caption(
+                                                "Cosine similarity between voice vectors: higher values indicate closer similarity. "
+                                                "This is an acoustic similarity indicator only, not proof of identity."
+                                            )
+                                        else:
+                                            st.info("No live voice sample verified yet for this candidate.")
+
+                                    # Expandable Voice Verification for Candidate
+                                    with st.expander("🎙️ Verify Voice Sample (Supporting Evidence)", expanded=False):
+                                        st.caption(
+                                            "Record a fresh voice sample from the student to cross-check against their registered voice embedding. "
+                                            "Embeddings are retrieved securely for enrolled students in this subject."
+                                        )
+                                        cand_audio = st.audio_input(
+                                            f"Record voice sample for {candidate['name']}",
+                                            sample_rate=16000,
+                                            key=f"audio_record_cand_{subject_id}_{candidate_id}",
+                                        )
+                                        if cand_audio is not None:
+                                            st.audio(cand_audio.getvalue(), format="audio/wav")
+                                            if st.button(
+                                                "Compare Voice Sample",
+                                                key=f"btn_compare_voice_{subject_id}_{candidate_id}",
+                                            ):
+                                                try:
+                                                    with st.spinner("Checking student voice embedding..."):
+                                                        voice_records = get_subject_voice_embeddings(subject_id)
+                                                        student_voice = next(
+                                                            (r for r in voice_records if r.get("student_id") == candidate_id),
+                                                            None,
+                                                        )
+                                                        if not student_voice or not student_voice.get("embedding"):
+                                                            st.warning(
+                                                                f"{candidate['name']} has not registered a voice sample yet."
+                                                            )
+                                                        else:
+                                                            new_voice_emb = generate_voice_embedding(
+                                                                cand_audio.getvalue(),
+                                                                f"cand_sample_{candidate_id}.wav",
+                                                            )
+                                                            sim = compare_voice_embeddings(
+                                                                student_voice["embedding"],
+                                                                new_voice_emb,
+                                                            )
+                                                            st.session_state[voice_key] = sim
+                                                            st.rerun()
+                                                except Exception as voice_err:
+                                                    st.error(f"Voice verification failed: {voice_err}")
+
                                     st.caption(
-                                        "A lower distance indicates a closer embedding, not proof of identity. "
-                                        "Review the original classroom photos and verify identity independently."
+                                        "⚠️ Face matching and voice similarity are supporting evidence only. "
+                                        "Neither metric automatically marks attendance. You must independently verify identity."
                                     )
                                     verified = st.checkbox(
                                         "I independently verified this student's identity and want to record them present.",
@@ -727,7 +797,7 @@ def teacher_screen():
                                             else:
                                                 st.success(
                                                     f"Attendance request completed for {candidate['name']}. "
-                                                    "If the student was already marked present today, the database may reject a duplicate."
+                                                    "If the student was already marked present today, duplicate recording is prevented."
                                                 )
                                             st.session_state.pop(
                                                 f"attendance_verified_{subject_id}_{candidate_id}",
@@ -741,6 +811,118 @@ def teacher_screen():
                             st.info(
                                 "No candidate matches were found. Check face registration and image quality."
                             )
+
+                    # ---------------------------------
+                    # MANUAL ATTENDANCE FALLBACK
+                    # ---------------------------------
+                    st.write("")
+                    st.divider()
+                    st.markdown("### 📋 Manual Attendance Fallback")
+                    st.write(
+                        "If a student is present in class but was missed or obstructed in the photos, "
+                        "you can independently verify their identity and record attendance manually."
+                    )
+
+                    try:
+                        all_enrolled = get_enrolled_students(subject_id)
+                        if not all_enrolled:
+                            st.info("No students are enrolled in this subject yet.")
+                        else:
+                            enrolled_options = {
+                                f"{s['name']} (Student ID: {s['id']})": s
+                                for s in all_enrolled
+                            }
+                            selected_manual_label = st.selectbox(
+                                "Select Enrolled Student",
+                                options=list(enrolled_options.keys()),
+                                key=f"manual_attendance_student_selector_{subject_id}",
+                            )
+                            selected_manual_student = enrolled_options[selected_manual_label]
+                            manual_student_id = int(selected_manual_student["id"])
+                            manual_student_name = selected_manual_student["name"]
+
+                            with st.container(border=True):
+                                st.markdown(f"**Manual Verification for {manual_student_name}** (Student ID: {manual_student_id})")
+
+                                # Optional voice verification for manual student
+                                with st.expander("🎙️ Verify Voice Sample (Optional Supporting Evidence)", expanded=False):
+                                    manual_voice_key = f"voice_sim_manual_{subject_id}_{manual_student_id}"
+                                    m_score = st.session_state.get(manual_voice_key)
+                                    if m_score is not None:
+                                        st.metric("Voice Cosine Similarity", f"{m_score:.3f}")
+                                        st.caption(
+                                            "Cosine similarity measures acoustic vector closeness only, not identity."
+                                        )
+
+                                    manual_audio = st.audio_input(
+                                        f"Record voice sample for {manual_student_name}",
+                                        sample_rate=16000,
+                                        key=f"audio_record_manual_{subject_id}_{manual_student_id}",
+                                    )
+                                    if manual_audio is not None:
+                                        st.audio(manual_audio.getvalue(), format="audio/wav")
+                                        if st.button(
+                                            "Compare Voice Sample",
+                                            key=f"btn_compare_manual_voice_{subject_id}_{manual_student_id}",
+                                        ):
+                                            try:
+                                                with st.spinner("Retrieving registered voice embedding..."):
+                                                    voice_records = get_subject_voice_embeddings(subject_id)
+                                                    m_voice = next(
+                                                        (r for r in voice_records if r.get("student_id") == manual_student_id),
+                                                        None,
+                                                    )
+                                                    if not m_voice or not m_voice.get("embedding"):
+                                                        st.warning(
+                                                            f"{manual_student_name} has not registered a voice sample yet."
+                                                        )
+                                                    else:
+                                                        new_v_emb = generate_voice_embedding(
+                                                            manual_audio.getvalue(),
+                                                            f"manual_sample_{manual_student_id}.wav",
+                                                        )
+                                                        sim = compare_voice_embeddings(
+                                                            m_voice["embedding"],
+                                                            new_v_emb,
+                                                        )
+                                                        st.session_state[manual_voice_key] = sim
+                                                        st.rerun()
+                                            except Exception as m_err:
+                                                st.error(f"Voice verification failed: {m_err}")
+
+                                manual_verified = st.checkbox(
+                                    "I independently confirmed that this student is present in class.",
+                                    key=f"manual_verified_{subject_id}_{manual_student_id}",
+                                )
+                                if st.button(
+                                    "Confirm and Save Attendance (Manual)",
+                                    key=f"confirm_manual_{subject_id}_{manual_student_id}",
+                                    disabled=not manual_verified,
+                                    type="primary",
+                                ):
+                                    try:
+                                        result = record_confirmed_attendance(
+                                            manual_student_id, subject_id
+                                        )
+                                        if result is True or result == [True]:
+                                            st.success(
+                                                f"Attendance saved for {manual_student_name}."
+                                            )
+                                        else:
+                                            st.success(
+                                                f"Attendance request completed for {manual_student_name}. "
+                                                "If already recorded today, duplicate recording is prevented."
+                                            )
+                                        st.session_state.pop(
+                                            f"manual_verified_{subject_id}_{manual_student_id}",
+                                            None,
+                                        )
+                                    except Exception as error:
+                                        st.error(
+                                            f"Attendance was not saved for {manual_student_name}: {error}"
+                                        )
+                    except Exception as err:
+                        st.error(f"Could not load enrolled students for manual attendance: {err}")
 
             except Exception as error:
                 st.error(f"Could not load the attendance workspace: {error}")
@@ -782,12 +964,71 @@ def teacher_screen():
                             "_date": parsed_timestamp.date() if parsed_timestamp else None,
                         })
 
+                    # ---------------------------------
+                    # SUBJECT-WISE STATISTICS
+                    # ---------------------------------
+                    subject_stats = {}
+                    for row in display_records:
+                        stat_key = (row["Subject"], row["Subject code"], row["Section"])
+                        if stat_key not in subject_stats:
+                            subject_stats[stat_key] = {
+                                "Subject": row["Subject"],
+                                "Subject Code": row["Subject code"],
+                                "Section": row["Section"],
+                                "Total Attendances": 0,
+                                "Students": set(),
+                                "Sessions": set(),
+                            }
+                        subject_stats[stat_key]["Total Attendances"] += 1
+                        if row["Student ID"]:
+                            subject_stats[stat_key]["Students"].add(row["Student ID"])
+                        if row["_date"]:
+                            subject_stats[stat_key]["Sessions"].add(str(row["_date"]))
+
+                    if subject_stats:
+                        with st.expander("📊 Subject-wise Attendance Summary", expanded=False):
+                            stats_table = [
+                                {
+                                    "Subject": s["Subject"],
+                                    "Code": s["Subject Code"],
+                                    "Section": s["Section"],
+                                    "Recorded Attendances": s["Total Attendances"],
+                                    "Unique Students": len(s["Students"]),
+                                    "Classes Held": len(s["Sessions"]),
+                                }
+                                for s in subject_stats.values()
+                            ]
+                            st.dataframe(
+                                stats_table,
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+
+                    # ---------------------------------
+                    # SEARCH AND FILTERS
+                    # ---------------------------------
                     st.markdown("### Search and Filters")
-                    search_text = st.text_input(
-                        "Search records",
-                        placeholder="Student name, ID, subject, code, or section...",
-                        key="attendance_records_search",
-                    ).strip().casefold()
+
+                    filter_col1, filter_col2 = st.columns(2)
+                    with filter_col1:
+                        search_text = st.text_input(
+                            "Search records",
+                            placeholder="Student name, ID, subject, code, or section...",
+                            key="attendance_records_search",
+                        ).strip().casefold()
+
+                    with filter_col2:
+                        # Dedicated Subject Filter
+                        teacher_subjects = get_teacher_subjects(teacher_user_id) or []
+                        subject_filter_options = ["All Subjects"] + [
+                            f"{subj['name']} ({subj['subject_code']}) — {subj['section']}"
+                            for subj in teacher_subjects
+                        ]
+                        selected_subject_filter = st.selectbox(
+                            "Filter by Subject",
+                            options=subject_filter_options,
+                            key="attendance_records_subject_filter",
+                        )
 
                     valid_dates = [row["_date"] for row in display_records if row["_date"]]
                     start_date = None
@@ -815,6 +1056,7 @@ def teacher_screen():
                     else:
                         filtered_records = []
                         for row in display_records:
+                            # Search text filter
                             searchable_text = " ".join([
                                 row["Student"], row["Student ID"], row["Subject"],
                                 row["Subject code"], row["Section"],
@@ -823,6 +1065,23 @@ def teacher_screen():
                             if search_text and search_text not in searchable_text:
                                 continue
 
+                            # Subject filter
+                            if selected_subject_filter != "All Subjects":
+                                # Match subject code or formatted label
+                                subject_matched = False
+                                for subj in teacher_subjects:
+                                    label = f"{subj['name']} ({subj['subject_code']}) — {subj['section']}"
+                                    if label == selected_subject_filter:
+                                        if (
+                                            row["Subject code"] == subj["subject_code"]
+                                            and row["Section"] == subj["section"]
+                                        ):
+                                            subject_matched = True
+                                        break
+                                if not subject_matched:
+                                    continue
+
+                            # Date filter
                             record_date = row["_date"]
                             if start_date and end_date:
                                 if record_date is None or record_date < start_date or record_date > end_date:
@@ -848,6 +1107,18 @@ def teacher_screen():
                                 table_records,
                                 use_container_width=True,
                                 hide_index=True,
+                            )
+
+                            # CSV Export
+                            df_export = pd.DataFrame(table_records)
+                            csv_buffer = io.StringIO()
+                            df_export.to_csv(csv_buffer, index=False)
+                            st.download_button(
+                                label="📥 Export Filtered Records (CSV)",
+                                data=csv_buffer.getvalue(),
+                                file_name=f"teacher_attendance_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+                                mime="text/csv",
+                                key="download_teacher_attendance_csv",
                             )
                         else:
                             st.info("No records match your search and date filters.")
