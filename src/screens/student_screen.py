@@ -17,7 +17,11 @@ from src.database.db import (
 )
 from src.face_recognition.face_detector import detect_faces
 from src.database.db import save_student_voice_embedding
-from src.face_recognition.voice_matcher import generate_voice_embedding
+from src.database.db import get_my_voice_embedding
+from src.face_recognition.voice_matcher import (
+    generate_voice_embedding,
+    compare_voice_embeddings,
+)
 
 
 def student_screen():
@@ -554,6 +558,51 @@ def show_student_dashboard(user):
                 st.success("Voice embedding registered successfully.")
             except Exception as error:
                 st.error(f"Voice registration failed: {error}")
+
+    # =============================================
+    # VOICE VERIFICATION
+    # =============================================
+    st.divider()
+    st.subheader("🔊 Voice Verification")
+    st.write(
+        "Record a fresh sample to compare it with your registered voice. "
+        "This displays a similarity score only; it does not prove identity "
+        "or automatically mark attendance."
+    )
+
+    verification_audio = st.audio_input(
+        "Record a fresh voice sample",
+        sample_rate=16000,
+        key="student_voice_verification_recorder",
+    )
+
+    if verification_audio is not None:
+        st.audio(verification_audio.getvalue(), format="audio/wav")
+        if st.button("Compare Voice", key="compare_student_voice_button"):
+            try:
+                with st.spinner("Comparing voice samples..."):
+                    registered_embedding = get_my_voice_embedding()
+                    if registered_embedding is None:
+                        st.warning(
+                            "No registered voice was found. "
+                            "Please register your voice first."
+                        )
+                    else:
+                        new_embedding = generate_voice_embedding(
+                            verification_audio.getvalue(),
+                            "verification_voice.wav",
+                        )
+                        similarity = compare_voice_embeddings(
+                            registered_embedding,
+                            new_embedding,
+                        )
+                        st.metric("Voice Similarity", f"{similarity:.3f}")
+                        st.info(
+                            "This score measures embedding similarity only. "
+                            "No identity or attendance decision was made."
+                        )
+            except Exception as error:
+                st.error(f"Voice comparison failed: {error}")
 
     # =============================================
     # LOGOUT
